@@ -4,8 +4,10 @@ Real integrations only: AI calls go to the provider's official API with the
 user's own key. If no provider is configured, endpoints return a clear error
 instead of fake results.
 """
-import json, os, sqlite3, subprocess, time
+import json, os, re, sqlite3, subprocess, threading, time
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -32,6 +34,11 @@ def init():
     CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
     """)
     c.commit()
+    # Lightweight migrations for scheduler execution.
+    cols = [r[1] for r in c.execute("PRAGMA table_info(schedules)")]
+    if "topic" not in cols: c.execute("ALTER TABLE schedules ADD COLUMN topic TEXT DEFAULT ''")
+    if "last_run" not in cols: c.execute("ALTER TABLE schedules ADD COLUMN last_run TEXT DEFAULT ''")
+    c.commit()
     # Seed free, keyless providers so the app works without any API key.
     if c.execute("SELECT COUNT(*) FROM connectors").fetchone()[0] == 0:
         c.execute("INSERT INTO connectors(name,category,provider,endpoint,api_key,model,enabled,created_at) VALUES('Pollinations (Free)','text','pollinations','https://text.pollinations.ai','','',1,?)", (time.time(),))
@@ -53,7 +60,7 @@ class JobIn(BaseModel):
     kind: str = "script"; topic: str; language: str = "American English"
 
 class ScheduleIn(BaseModel):
-    account_id: int; time_hhmm: str; timezone: str = "Asia/Kolkata"
+    account_id: int; time_hhmm: str; timezone: str = "Asia/Kolkata"; topic: str = ""
 
 class SlideshowIn(BaseModel):
     images: list[str]; seconds_each: float = 3.0; title: str = "automan-video"
@@ -174,7 +181,7 @@ def jobs():
 
 @app.post("/api/schedules")
 def add_schedule(x: ScheduleIn):
-    c = db(); cur = c.execute("INSERT INTO schedules(account_id,time_hhmm,timezone) VALUES(?,?,?)", (x.account_id, x.time_hhmm, x.timezone)); c.commit(); sid = cur.lastrowid; c.close()
+    c = db(); cur = c.execute("INSERT INTO schedules(account_id,time_hhmm,timezone,topic) VALUES(?,?,?,?)", (x.account_id, x.time_hhmm, x.timezone, x.topic)); c.commit(); sid = cur.lastrowid; c.close()
     return {"id": sid}
 
 @app.get("/api/schedules")
@@ -226,6 +233,159 @@ async def voice_tts(x: VoiceIn):
         return {"ok": True, "path": str(out), "provider": "gTTS (free)"}
     except Exception as e:
         raise HTTPException(502, f"Voice generation failed: {e}")
+
+class CaptionIn(BaseModel):
+    topic: str; script: str = ""
+
+class ThumbnailIn(BaseModel):
+    image_path: str; title: str; subtitle: str = ""
+
+class PipelineIn(BaseModel):
+    topic: str; script: str = ""; image_prompt: str = ""; voice: str = "en-US-ChristopherNeural"
+
+def save_content(kind: str, title: str, path: str = ""):
+    c = db(); c.execute("INSERT INTO content(kind,title,status,path,created_at) VALUES(?,?,'ready',?,?)", (kind, title[:120], path, time.time())); c.commit(); c.close()
+
+def local_script(topic: str) -> str:
+    t = topic.strip().rstrip(".")
+    return (f"Stop scrolling. This is {t}. Most people miss the one detail that changes everything. "
+            f"Here is the simple breakdown: start with the problem, watch the turning point, and notice the result. "
+            f"That is why {t} matters right now. Follow for the next breakdown.")
+
+def caption_pack(topic: str, script: str = "") -> dict:
+    words = [w for w in re.findall(r"[A-Za-z0-9]+", topic) if len(w) > 2]
+    tags = []
+    for w in words[:5]: tags.append("#" + w[:1].upper() + w[1:])
+    for extra in ["#Shorts", "#Viral", "#AutoManAI"]:
+        if extra not in tags: tags.append(extra)
+    caption = f"{topic.strip().rstrip('.')} — full breakdown inside. Watch till the end."
+    return {"caption": caption, "hashtags": tags[:8]}
+
+def local_image_file(prompt: str, width: int = 720, height: int = 1280) -> Path:
+    from PIL import Image, ImageDraw, ImageFont
+    img = Image.new("RGB", (width, height), (11, 16, 32)); d = ImageDraw.Draw(img, "RGBA")
+    for y in range(height):
+        d.line([(0, y), (width, y)], fill=(11 + int(50 * y / height), 16, 32 + int(90 * y / height)))
+    d.ellipse([width * .55, height * .08, width * 1.25, height * .42], fill=(124, 58, 237, 90))
+    d.ellipse([-width * .25, height * .55, width * .45, height * .9], fill=(37, 99, 235, 80))
+    font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    try: font = ImageFont.truetype(font_path, 54)
+    except Exception: font = ImageFont.load_default()
+    words = prompt.upper().split()[:10]; lines = []; cur = ""
+    for w in words:
+        if len(cur + " " + w) > 16 and cur: lines.append(cur); cur = w
+        else: cur = (cur + " " + w).strip()
+    if cur: lines.append(cur)
+    y = height // 2 - len(lines) * 34
+    for line in lines[:5]:
+        d.text((width // 2, y), line, font=font, fill=(255, 255, 255), anchor="ma", stroke_width=3, stroke_fill=(0, 0, 0)); y += 68
+    out = MEDIA / f"image-local-{int(time.time() * 1000)}.jpg"; img.save(out, quality=90); return out
+
+def image_file(prompt: str, width: int = 720, height: int = 1280) -> tuple[Path, str]:
+    from urllib.parse import quote
+    for attempt in range(3):
+        url = f"https://image.pollinations.ai/prompt/{quote(prompt[:800])}?width={width}&height={height}&seed={int(time.time() * 1000) % 1000000 + attempt}&nologo=true"
+        try:
+            resp = httpx.Client(proxy=PROXY).get(url, timeout=120); resp.raise_for_status()
+            out = MEDIA / f"image-{int(time.time() * 1000)}.jpg"; out.write_bytes(resp.content); return out, "pollinations (free)"
+        except Exception:
+            time.sleep(3)
+    return local_image_file(prompt, width, height), "local-fallback"
+
+def voice_file(text: str) -> Path:
+    from gtts import gTTS
+    out = MEDIA / f"voice-{int(time.time() * 1000)}.mp3"; gTTS(text[:900]).save(str(out)); return out
+
+def media_duration(path: Path) -> float:
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)], capture_output=True, text=True)
+    try: return float(r.stdout.strip())
+    except Exception: return 12.0
+
+def thumbnail_file(image_path: str, title: str, subtitle: str = "") -> Path:
+    from PIL import Image, ImageDraw, ImageFont, ImageOps
+    img = ImageOps.fit(Image.open(image_path).convert("RGB"), (1280, 720))
+    overlay = Image.new("RGBA", (1280, 720), (0, 0, 0, 0)); d = ImageDraw.Draw(overlay)
+    for y in range(420, 720): d.line([(0, y), (1280, y)], fill=(0, 0, 0, int(180 * (y - 420) / 300)))
+    img = Image.alpha_composite(img.convert("RGBA"), overlay); d = ImageDraw.Draw(img)
+    font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    try: font = ImageFont.truetype(font_path, 72); small = ImageFont.truetype(font_path, 34)
+    except Exception: font = ImageFont.load_default(); small = font
+    words = title.upper().split(); lines = []; cur = ""
+    for w in words:
+        if len(cur + " " + w) > 22 and cur: lines.append(cur); cur = w
+        else: cur = (cur + " " + w).strip()
+    if cur: lines.append(cur)
+    y = 720 - 70 - len(lines[:3]) * 82
+    for line in lines[:3]:
+        d.text((42, y), line, font=font, fill=(255, 255, 255), stroke_width=5, stroke_fill=(0, 0, 0)); y += 82
+    if subtitle: d.text((44, y + 4), subtitle.upper()[:60], font=small, fill=(255, 214, 64), stroke_width=3, stroke_fill=(0, 0, 0))
+    out = MEDIA / f"thumbnail-{int(time.time() * 1000)}.png"; img.convert("RGB").save(out); return out
+
+def run_pipeline(topic: str, script: str = "", image_prompt: str = "", voice: str = "en-US-ChristopherNeural") -> dict:
+    c = db(); cur = c.execute("INSERT INTO jobs(kind,status,payload,created_at) VALUES('pipeline','running',?,?)", (json.dumps({"topic": topic}), time.time())); jid = cur.lastrowid; c.commit(); c.close()
+    try:
+        if script.strip(): text, provider = script.strip(), "user"
+        else:
+            try: text, provider = ai_generate(f"Write a 70-90 word vertical-video narration script about: {topic}. Hook first, simple American English, end with a follow call to action.")
+            except HTTPException: text, provider = local_script(topic), "local-template"
+        cap = caption_pack(topic, text)
+        base_prompt = image_prompt.strip() or f"cinematic vertical photo about {topic}, realistic, dramatic natural light, detailed"
+        image_results = [image_file(base_prompt + suffix) for suffix in ["", ", close-up detail", ", wide dramatic angle"]]
+        images = [p for p, _ in image_results]; image_provider = ", ".join(sorted(set(p for _, p in image_results)))
+        voice_path = voice_file(text)
+        seconds_each = max(2.0, media_duration(voice_path) / len(images))
+        lst = MEDIA / f"pipeline-{jid}.txt"; lst.write_text("".join(f"file '{p}'\nduration {seconds_each}\n" for p in images) + f"file '{images[-1]}'\n")
+        silent = MEDIA / f"pipeline-{jid}-silent.mp4"; final = MEDIA / f"pipeline-{jid}.mp4"
+        r = subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-vf", "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,format=yuv420p", "-r", "30", "-c:v", "libx264", "-preset", "veryfast", str(silent)], capture_output=True, text=True)
+        if r.returncode != 0: raise RuntimeError("FFmpeg video failed: " + r.stderr[-400:])
+        r = subprocess.run(["ffmpeg", "-y", "-i", str(silent), "-i", str(voice_path), "-c:v", "copy", "-c:a", "aac", "-shortest", str(final)], capture_output=True, text=True)
+        if r.returncode != 0: raise RuntimeError("FFmpeg audio failed: " + r.stderr[-400:])
+        thumb = thumbnail_file(str(images[0]), topic, "AutoMan AI")
+        save_content("script", topic); save_content("caption", cap["caption"])
+        for p in images: save_content("image", topic, str(p))
+        save_content("video", topic, str(final)); save_content("thumbnail", topic, str(thumb))
+        result = {"id": jid, "status": "done", "provider": provider, "image_provider": image_provider, "script": text, "caption": cap["caption"], "hashtags": cap["hashtags"], "images": [str(p) for p in images], "voice": str(voice_path), "video": str(final), "thumbnail": str(thumb)}
+        c = db(); c.execute("UPDATE jobs SET status='done', result=? WHERE id=?", (json.dumps(result), jid)); c.commit(); c.close(); return result
+    except Exception as e:
+        c = db(); c.execute("UPDATE jobs SET status='failed', error=? WHERE id=?", (str(e), jid)); c.commit(); c.close()
+        return {"id": jid, "status": "failed", "error": str(e)}
+
+def run_due_schedules() -> list:
+    c = db(); on = (c.execute("SELECT value FROM settings WHERE key='automation'").fetchone() or ["off"])[0] == "on"
+    rows = [dict(r) for r in c.execute("SELECT * FROM schedules WHERE enabled=1 ORDER BY id")] if on else []; c.close()
+    out = []
+    for s in rows:
+        try: now = datetime.now(ZoneInfo(s["timezone"] or "Asia/Kolkata"))
+        except Exception: now = datetime.now(ZoneInfo("Asia/Kolkata"))
+        if now.strftime("%H:%M") == s["time_hhmm"] and (s.get("last_run") or "") != now.strftime("%Y-%m-%d"):
+            c = db(); c.execute("UPDATE schedules SET last_run=? WHERE id=?", (now.strftime("%Y-%m-%d"), s["id"])); c.commit(); c.close()
+            out.append(run_pipeline(s.get("topic") or "Daily motivational short"))
+    return out
+
+def scheduler_loop():
+    while True:
+        try: run_due_schedules()
+        except Exception: pass
+        time.sleep(30)
+
+@app.on_event("startup")
+def start_scheduler():
+    threading.Thread(target=scheduler_loop, daemon=True).start()
+
+@app.post("/api/caption/generate")
+def caption_generate(x: CaptionIn): return caption_pack(x.topic, x.script)
+
+@app.post("/api/thumbnail/generate")
+def thumbnail_generate(x: ThumbnailIn):
+    if not Path(x.image_path).exists(): raise HTTPException(400, "Image file not found")
+    out = thumbnail_file(x.image_path, x.title, x.subtitle); save_content("thumbnail", x.title, str(out))
+    return {"ok": True, "path": str(out)}
+
+@app.post("/api/pipeline/run")
+def pipeline_run(x: PipelineIn): return run_pipeline(x.topic, x.script, x.image_prompt, x.voice)
+
+@app.post("/api/schedules/run-due")
+def schedules_run_due(): return {"ran": run_due_schedules()}
 
 @app.get("/api/content")
 def content():

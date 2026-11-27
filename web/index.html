@@ -6,7 +6,7 @@ body{margin:0;font-family:system-ui;background:radial-gradient(1000px 600px at 2
 .card{background:rgba(255,255,255,.08);border:1px solid rgba(168,140,255,.45);border-radius:18px;padding:16px;backdrop-filter:blur(12px);box-shadow:0 0 24px rgba(124,58,237,.25)}
 .num{font-size:30px;font-weight:800}.lbl{opacity:.8}
 button{background:linear-gradient(135deg,#7c3aed,#2563eb);color:#fff;border:0;border-radius:12px;padding:10px 16px;font-weight:700;cursor:pointer}
-input,select{width:100%;padding:10px;border-radius:10px;border:1px solid #555;background:#111827;color:#fff;margin:4px 0 10px}
+input,select,textarea{width:100%;padding:10px;border-radius:10px;border:1px solid #555;background:#111827;color:#fff;margin:4px 0 10px;box-sizing:border-box}
 pre{white-space:pre-wrap;background:#0f172a;padding:12px;border-radius:12px}
 </style></head><body><div class="wrap">
 <h1>AutoMan AI</h1><p>AI social media automation dashboard</p>
@@ -20,6 +20,16 @@ pre{white-space:pre-wrap;background:#0f172a;padding:12px;border-radius:12px}
 <button onclick="addConn()">Add Connector</button><pre id="connOut"></pre></div>
 <div class="card" style="margin-top:16px"><h3>Quick Generate Script</h3>
 <input id="topic" placeholder="Topic"><button onclick="gen()">Generate</button><pre id="genOut"></pre></div>
+<div class="card" style="margin-top:16px"><h3>Automation Pipeline</h3>
+<input id="ptopic" placeholder="Video topic"><textarea id="pscript" rows="3" placeholder="Script (optional — leave empty for auto)"></textarea>
+<button onclick="runPipeline()">Run Pipeline</button><pre id="pipeOut"></pre></div>
+<div class="card" style="margin-top:16px"><h3>Caption Generator</h3>
+<input id="ctopic" placeholder="Caption topic"><button onclick="genCaption()">Generate Caption</button><pre id="capOut"></pre></div>
+<div class="card" style="margin-top:16px"><h3>Schedules</h3>
+<input id="sacct" placeholder="Account ID" value="1"><input id="stime" placeholder="Time HH:MM"><input id="stopic" placeholder="Schedule topic">
+<button onclick="addSchedule()">Add Schedule</button> <button onclick="runDue()">Run Due Now</button><pre id="schedOut"></pre></div>
+<div class="card" style="margin-top:16px"><h3>Content Library</h3>
+<button onclick="loadContent()">Refresh Content</button><pre id="contentOut"></pre></div>
 </div><script>
 async function loadStats(){const s=await(await fetch('/api/stats')).json();
 document.getElementById('stats').innerHTML=Object.entries(s).map(([k,v])=>`<div class="card"><div class="num">${v}</div><div class="lbl">${k.replaceAll('_',' ')}</div></div>`).join('')}
@@ -29,5 +39,16 @@ const r=await(await fetch('/api/connectors',{method:'POST',headers:{'Content-Typ
 connOut.textContent=JSON.stringify(r,null,2);loadStats()}
 async function gen(){const r=await(await fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({topic:topic.value})})).json();
 genOut.textContent=JSON.stringify(r,null,2);loadStats()}
-loadStats();
+async function runPipeline(){pipeOut.textContent='Running pipeline...';
+const r=await(await fetch('/api/pipeline/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({topic:ptopic.value,script:pscript.value})})).json();
+pipeOut.textContent=JSON.stringify(r,null,2);loadStats();loadContent()}
+async function genCaption(){const r=await(await fetch('/api/caption/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({topic:ctopic.value})})).json();
+capOut.textContent=JSON.stringify(r,null,2)}
+async function addSchedule(){const r=await(await fetch('/api/schedules',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({account_id:parseInt(sacct.value||'1'),time_hhmm:stime.value,topic:stopic.value})})).json();
+schedOut.textContent=JSON.stringify(r,null,2);loadStats()}
+async function runDue(){const r=await(await fetch('/api/schedules/run-due',{method:'POST'})).json();
+schedOut.textContent=JSON.stringify(r,null,2);loadStats();loadContent()}
+async function loadContent(){const r=await(await fetch('/api/content')).json();
+contentOut.textContent=r.slice(0,20).map(x=>`${x.kind} · ${x.title} · ${x.path||''}`).join('\n')||'No content yet'}
+loadStats();loadContent();
 </script></body></html>
