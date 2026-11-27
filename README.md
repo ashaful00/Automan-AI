@@ -18,6 +18,7 @@ Open http://localhost:8765
 - Automation pipeline: topic/script → caption + hashtags → images → voice → 9:16 video with audio → VFX thumbnail (local image fallback if the free image service is rate-limited, always labeled)
 - Caption/hashtag generator and thumbnail studio endpoints
 - Scheduler worker: when Master Automation is on, due schedules run the pipeline automatically
+- Lifetime topic queue: add topics anytime (`/api/topics` or dashboard); schedules use queued topics first, then evergreen rotation, so a one-time setup keeps running daily without repeating topics
 - Script jobs with success/failure tracking
 - FFmpeg slideshow video export (9:16) from real image files
 

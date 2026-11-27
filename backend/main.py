@@ -32,12 +32,14 @@ def init():
     CREATE TABLE IF NOT EXISTS schedules(id INTEGER PRIMARY KEY, account_id INTEGER, time_hhmm TEXT, timezone TEXT DEFAULT 'Asia/Kolkata', enabled INTEGER DEFAULT 1);
     CREATE TABLE IF NOT EXISTS content(id INTEGER PRIMARY KEY, kind TEXT, title TEXT, status TEXT, path TEXT, created_at REAL);
     CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE IF NOT EXISTS topics(id INTEGER PRIMARY KEY, topic TEXT, status TEXT DEFAULT 'pending', created_at REAL, used_at REAL);
     """)
     c.commit()
     # Lightweight migrations for scheduler execution.
     cols = [r[1] for r in c.execute("PRAGMA table_info(schedules)")]
     if "topic" not in cols: c.execute("ALTER TABLE schedules ADD COLUMN topic TEXT DEFAULT ''")
     if "last_run" not in cols: c.execute("ALTER TABLE schedules ADD COLUMN last_run TEXT DEFAULT ''")
+    if "run_count" not in cols: c.execute("ALTER TABLE schedules ADD COLUMN run_count INTEGER DEFAULT 0")
     c.commit()
     # Seed free, keyless providers so the app works without any API key.
     if c.execute("SELECT COUNT(*) FROM connectors").fetchone()[0] == 0:
@@ -243,6 +245,9 @@ class ThumbnailIn(BaseModel):
 class PipelineIn(BaseModel):
     topic: str; script: str = ""; image_prompt: str = ""; voice: str = "en-US-ChristopherNeural"
 
+class TopicIn(BaseModel):
+    topic: str
+
 def save_content(kind: str, title: str, path: str = ""):
     c = db(); c.execute("INSERT INTO content(kind,title,status,path,created_at) VALUES(?,?,'ready',?,?)", (kind, title[:120], path, time.time())); c.commit(); c.close()
 
@@ -350,6 +355,41 @@ def run_pipeline(topic: str, script: str = "", image_prompt: str = "", voice: st
         c = db(); c.execute("UPDATE jobs SET status='failed', error=? WHERE id=?", (str(e), jid)); c.commit(); c.close()
         return {"id": jid, "status": "failed", "error": str(e)}
 
+EVERGREEN_TOPICS = [
+    "Giant watermelon hydraulic press crush", "How the Great Pyramids were built",
+    "A small kindness that changed a stranger's day", "Vice City neon street race at sunset",
+    "The cold case solved by one DNA clue", "Giant ice block hydraulic press crush",
+    "The lost city hidden in the jungle", "A father's silent sacrifice for his daughter",
+    "Beach sunset showdown in Vice City", "The trial that changed America",
+    "Giant pumpkin hydraulic press crush", "The temple that survived a thousand years",
+]
+TOPIC_ANGLES = ["the untold story", "what really happened", "the turning point", "the final result", "the hidden detail", "the full breakdown"]
+
+def next_topic(seed: str = "", run_count: int = 0) -> str:
+    """Lifetime topic supply: user queue first, then evergreen rotation so schedules never stop."""
+    c = db(); row = c.execute("SELECT * FROM topics WHERE status='pending' ORDER BY id LIMIT 1").fetchone()
+    if row:
+        c.execute("UPDATE topics SET status='used', used_at=? WHERE id=?", (time.time(), row["id"])); c.commit(); c.close(); return row["topic"]
+    used = c.execute("SELECT COUNT(*) FROM topics WHERE status='used'").fetchone()[0]
+    if seed.strip():
+        topic = f"{seed.strip().rstrip('.')}: {TOPIC_ANGLES[run_count % len(TOPIC_ANGLES)]}"
+    else:
+        base = EVERGREEN_TOPICS[used % len(EVERGREEN_TOPICS)]; angle = TOPIC_ANGLES[(used // len(EVERGREEN_TOPICS)) % len(TOPIC_ANGLES)]
+        topic = base if used < len(EVERGREEN_TOPICS) else f"{base}: {angle}"
+    c.execute("INSERT INTO topics(topic,status,created_at,used_at) VALUES(?,'used',?,?)", (topic, time.time(), time.time())); c.commit(); c.close(); return topic
+
+@app.post("/api/topics")
+def add_topic(x: TopicIn):
+    c = db(); cur = c.execute("INSERT INTO topics(topic,created_at) VALUES(?,?)", (x.topic.strip(), time.time())); c.commit(); tid = cur.lastrowid; c.close(); return {"id": tid, "status": "pending"}
+
+@app.get("/api/topics")
+def list_topics():
+    c = db(); rows = [dict(r) for r in c.execute("SELECT * FROM topics ORDER BY id DESC LIMIT 100")]; c.close(); return rows
+
+@app.delete("/api/topics/{tid}")
+def del_topic(tid: int):
+    c = db(); c.execute("DELETE FROM topics WHERE id=?", (tid,)); c.commit(); c.close(); return {"ok": True}
+
 def run_due_schedules() -> list:
     c = db(); on = (c.execute("SELECT value FROM settings WHERE key='automation'").fetchone() or ["off"])[0] == "on"
     rows = [dict(r) for r in c.execute("SELECT * FROM schedules WHERE enabled=1 ORDER BY id")] if on else []; c.close()
@@ -358,8 +398,8 @@ def run_due_schedules() -> list:
         try: now = datetime.now(ZoneInfo(s["timezone"] or "Asia/Kolkata"))
         except Exception: now = datetime.now(ZoneInfo("Asia/Kolkata"))
         if now.strftime("%H:%M") == s["time_hhmm"] and (s.get("last_run") or "") != now.strftime("%Y-%m-%d"):
-            c = db(); c.execute("UPDATE schedules SET last_run=? WHERE id=?", (now.strftime("%Y-%m-%d"), s["id"])); c.commit(); c.close()
-            out.append(run_pipeline(s.get("topic") or "Daily motivational short"))
+            c = db(); c.execute("UPDATE schedules SET last_run=?, run_count=COALESCE(run_count,0)+1 WHERE id=?", (now.strftime("%Y-%m-%d"), s["id"])); c.commit(); c.close()
+            out.append(run_pipeline(next_topic(s.get("topic") or "", s.get("run_count") or 0)))
     return out
 
 def scheduler_loop():

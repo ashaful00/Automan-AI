@@ -28,6 +28,9 @@ pre{white-space:pre-wrap;background:#0f172a;padding:12px;border-radius:12px}
 <div class="card" style="margin-top:16px"><h3>Schedules</h3>
 <input id="sacct" placeholder="Account ID" value="1"><input id="stime" placeholder="Time HH:MM"><input id="stopic" placeholder="Schedule topic">
 <button onclick="addSchedule()">Add Schedule</button> <button onclick="runDue()">Run Due Now</button><pre id="schedOut"></pre></div>
+<div class="card" style="margin-top:16px"><h3>Topic Queue (Lifetime)</h3>
+<p style="opacity:.85">Add topics anytime. Schedules use queued topics first, then evergreen topics automatically — one-time setup runs daily for life.</p>
+<input id="qtopic" placeholder="New topic"><button onclick="addTopic()">Add Topic</button> <button onclick="loadTopics()">Refresh Topics</button><pre id="topicOut"></pre></div>
 <div class="card" style="margin-top:16px"><h3>Content Library</h3>
 <button onclick="loadContent()">Refresh Content</button><pre id="contentOut"></pre></div>
 </div><script>
@@ -50,5 +53,9 @@ async function runDue(){const r=await(await fetch('/api/schedules/run-due',{meth
 schedOut.textContent=JSON.stringify(r,null,2);loadStats();loadContent()}
 async function loadContent(){const r=await(await fetch('/api/content')).json();
 contentOut.textContent=r.slice(0,20).map(x=>`${x.kind} · ${x.title} · ${x.path||''}`).join('\n')||'No content yet'}
-loadStats();loadContent();
+async function addTopic(){const r=await(await fetch('/api/topics',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({topic:qtopic.value})})).json();
+topicOut.textContent=JSON.stringify(r,null,2);loadTopics()}
+async function loadTopics(){const r=await(await fetch('/api/topics')).json();
+topicOut.textContent=r.slice(0,20).map(x=>`${x.status} · ${x.topic}`).join('\n')||'Queue empty — evergreen topics will be used'}
+loadStats();loadContent();loadTopics();
 </script></body></html>
