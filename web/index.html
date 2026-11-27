@@ -1,0 +1,33 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AutoMan AI</title><style>
+body{margin:0;font-family:system-ui;background:radial-gradient(1000px 600px at 20% 0%,#3b1d7a,#0b1020 60%);color:#fff;min-height:100vh}
+.wrap{max-width:1100px;margin:auto;padding:24px}h1{font-size:34px;margin:8px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px}
+.card{background:rgba(255,255,255,.08);border:1px solid rgba(168,140,255,.45);border-radius:18px;padding:16px;backdrop-filter:blur(12px);box-shadow:0 0 24px rgba(124,58,237,.25)}
+.num{font-size:30px;font-weight:800}.lbl{opacity:.8}
+button{background:linear-gradient(135deg,#7c3aed,#2563eb);color:#fff;border:0;border-radius:12px;padding:10px 16px;font-weight:700;cursor:pointer}
+input,select{width:100%;padding:10px;border-radius:10px;border:1px solid #555;background:#111827;color:#fff;margin:4px 0 10px}
+pre{white-space:pre-wrap;background:#0f172a;padding:12px;border-radius:12px}
+</style></head><body><div class="wrap">
+<h1>AutoMan AI</h1><p>AI social media automation dashboard</p>
+<div class="grid" id="stats"></div>
+<div class="card" style="margin-top:16px"><h3>Master Automation</h3>
+<button onclick="setAuto(true)">Enable</button> <button onclick="setAuto(false)">Disable</button>
+<button onclick="loadStats()">Refresh All</button></div>
+<div class="card" style="margin-top:16px"><h3>Add AI Connector</h3>
+<input id="cname" placeholder="Name"><select id="cprov"><option value="openai">OpenAI</option><option value="anthropic">Claude</option><option value="gemini">Gemini</option><option value="ollama">Ollama</option></select>
+<input id="ckey" placeholder="API key"><input id="cmodel" placeholder="Model (optional)">
+<button onclick="addConn()">Add Connector</button><pre id="connOut"></pre></div>
+<div class="card" style="margin-top:16px"><h3>Quick Generate Script</h3>
+<input id="topic" placeholder="Topic"><button onclick="gen()">Generate</button><pre id="genOut"></pre></div>
+</div><script>
+async function loadStats(){const s=await(await fetch('/api/stats')).json();
+document.getElementById('stats').innerHTML=Object.entries(s).map(([k,v])=>`<div class="card"><div class="num">${v}</div><div class="lbl">${k.replaceAll('_',' ')}</div></div>`).join('')}
+async function setAuto(on){await fetch('/api/automation?on='+on,{method:'POST'});loadStats()}
+async function addConn(){const body={name:cname.value,category:'text',provider:cprov.value,api_key:ckey.value,model:cmodel.value};
+const r=await(await fetch('/api/connectors',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
+connOut.textContent=JSON.stringify(r,null,2);loadStats()}
+async function gen(){const r=await(await fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({topic:topic.value})})).json();
+genOut.textContent=JSON.stringify(r,null,2);loadStats()}
+loadStats();
+</script></body></html>
