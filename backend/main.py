@@ -40,6 +40,9 @@ def init():
     if "topic" not in cols: c.execute("ALTER TABLE schedules ADD COLUMN topic TEXT DEFAULT ''")
     if "last_run" not in cols: c.execute("ALTER TABLE schedules ADD COLUMN last_run TEXT DEFAULT ''")
     if "run_count" not in cols: c.execute("ALTER TABLE schedules ADD COLUMN run_count INTEGER DEFAULT 0")
+    acols = [r[1] for r in c.execute("PRAGMA table_info(accounts)")]
+    if "access_token" not in acols: c.execute("ALTER TABLE accounts ADD COLUMN access_token TEXT DEFAULT ''")
+    if "refresh_token" not in acols: c.execute("ALTER TABLE accounts ADD COLUMN refresh_token TEXT DEFAULT ''")
     c.commit()
     # Seed free, keyless providers so the app works without any API key.
     if c.execute("SELECT COUNT(*) FROM connectors").fetchone()[0] == 0:
@@ -248,6 +251,12 @@ class PipelineIn(BaseModel):
 class TopicIn(BaseModel):
     topic: str
 
+class AccountIn(BaseModel):
+    platform: str; name: str; external_id: str = ""; access_token: str = ""
+
+class PublishIn(BaseModel):
+    account_id: int; path: str; caption: str = ""; title: str = ""
+
 def save_content(kind: str, title: str, path: str = ""):
     c = db(); c.execute("INSERT INTO content(kind,title,status,path,created_at) VALUES(?,?,'ready',?,?)", (kind, title[:120], path, time.time())); c.commit(); c.close()
 
@@ -426,6 +435,83 @@ def pipeline_run(x: PipelineIn): return run_pipeline(x.topic, x.script, x.image_
 
 @app.post("/api/schedules/run-due")
 def schedules_run_due(): return {"ran": run_due_schedules()}
+
+@app.get("/api/accounts")
+def list_accounts():
+    c = db(); rows = [dict(r) for r in c.execute("SELECT * FROM accounts ORDER BY id")]; c.close()
+    for r in rows: r["access_token"] = mask(r.get("access_token") or ""); r["refresh_token"] = mask(r.get("refresh_token") or "")
+    return rows
+
+@app.post("/api/accounts")
+def add_account(x: AccountIn):
+    status = "connected" if x.access_token else "pending_oauth"
+    c = db(); cur = c.execute("INSERT INTO accounts(platform,name,external_id,status,access_token) VALUES(?,?,?,?,?)", (x.platform, x.name, x.external_id, status, x.access_token)); c.commit(); aid = cur.lastrowid; c.close()
+    return {"id": aid, "status": status}
+
+@app.delete("/api/accounts/{aid}")
+def del_account(aid: int):
+    c = db(); c.execute("DELETE FROM accounts WHERE id=?", (aid,)); c.commit(); c.close(); return {"ok": True}
+
+@app.get("/api/oauth/{platform}/start")
+def oauth_start(platform: str, redirect_uri: str = "http://localhost:8765/api/oauth/callback"):
+    from urllib.parse import quote
+    if platform in ("facebook", "meta", "instagram"):
+        cid = os.getenv("META_APP_ID", "")
+        if not cid: raise HTTPException(400, "Meta OAuth not configured. Create a Meta developer app and set META_APP_ID and META_APP_SECRET, then retry.")
+        return {"auth_url": f"https://www.facebook.com/v19.0/dialog/oauth?client_id={cid}&redirect_uri={quote(redirect_uri)}&scope=pages_manage_posts,pages_read_engagement,pages_show_list"}
+    if platform in ("youtube", "google"):
+        cid = os.getenv("GOOGLE_CLIENT_ID", "")
+        if not cid: raise HTTPException(400, "Google OAuth not configured. Create a Google OAuth client and set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET, then retry.")
+        return {"auth_url": f"https://accounts.google.com/o/oauth2/v2/auth?client_id={cid}&redirect_uri={quote(redirect_uri)}&response_type=code&scope=https://www.googleapis.com/auth/youtube.upload&access_type=offline&prompt=consent"}
+    raise HTTPException(400, "Supported OAuth platforms: facebook, youtube")
+
+@app.get("/api/oauth/callback")
+def oauth_callback(code: str = "", platform: str = "facebook", redirect_uri: str = "http://localhost:8765/api/oauth/callback"):
+    if not code: raise HTTPException(400, "Missing OAuth code")
+    if platform in ("facebook", "meta", "instagram"):
+        cid, secret = os.getenv("META_APP_ID", ""), os.getenv("META_APP_SECRET", "")
+        if not cid or not secret: raise HTTPException(400, "META_APP_ID/META_APP_SECRET not configured")
+        r = httpx.Client(proxy=PROXY).get("https://graph.facebook.com/v19.0/oauth/access_token", params={"client_id": cid, "client_secret": secret, "redirect_uri": redirect_uri, "code": code}, timeout=30); r.raise_for_status()
+        user_token = r.json()["access_token"]
+        pages = httpx.Client(proxy=PROXY).get("https://graph.facebook.com/v19.0/me/accounts", params={"access_token": user_token}, timeout=30); pages.raise_for_status()
+        c = db(); added = []
+        for p in pages.json().get("data", []):
+            cur = c.execute("INSERT INTO accounts(platform,name,external_id,status,access_token) VALUES('facebook',?,?,'connected',?)", (p.get("name", ""), p.get("id", ""), p.get("access_token", ""))); added.append(cur.lastrowid)
+        c.commit(); c.close(); return {"connected_accounts": added}
+    cid, secret = os.getenv("GOOGLE_CLIENT_ID", ""), os.getenv("GOOGLE_CLIENT_SECRET", "")
+    if not cid or not secret: raise HTTPException(400, "GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET not configured")
+    r = httpx.Client(proxy=PROXY).post("https://oauth2.googleapis.com/token", data={"code": code, "client_id": cid, "client_secret": secret, "redirect_uri": redirect_uri, "grant_type": "authorization_code"}, timeout=30); r.raise_for_status()
+    tok = r.json(); ch = httpx.Client(proxy=PROXY).get("https://www.googleapis.com/youtube/v3/channels", params={"part": "snippet", "mine": "true"}, headers={"Authorization": f"Bearer {tok['access_token']}"}, timeout=30); ch.raise_for_status()
+    items = ch.json().get("items", []); name = items[0]["snippet"]["title"] if items else "YouTube"; ext = items[0]["id"] if items else ""
+    c = db(); cur = c.execute("INSERT INTO accounts(platform,name,external_id,status,access_token,refresh_token) VALUES('youtube',?,?,'connected',?,?)", (name, ext, tok["access_token"], tok.get("refresh_token", ""))); c.commit(); aid = cur.lastrowid; c.close()
+    return {"connected_accounts": [aid]}
+
+@app.post("/api/publish")
+def publish(x: PublishIn):
+    c = db(); a = c.execute("SELECT * FROM accounts WHERE id=?", (x.account_id,)).fetchone(); c.close()
+    if not a: raise HTTPException(404, "Account not found")
+    if not a["access_token"]: raise HTTPException(400, "Account is not connected. Complete OAuth for this account first; no publish was attempted.")
+    p = Path(x.path)
+    if not p.exists(): raise HTTPException(400, "Media file not found")
+    is_video = p.suffix.lower() in (".mp4", ".mov", ".webm")
+    try:
+        if a["platform"] == "facebook":
+            if is_video:
+                with open(p, "rb") as f: r = httpx.Client(proxy=PROXY).post(f"https://graph.facebook.com/v19.0/{a['external_id']}/videos", data={"description": x.caption, "access_token": a["access_token"]}, files={"source": f}, timeout=300)
+            else:
+                with open(p, "rb") as f: r = httpx.Client(proxy=PROXY).post(f"https://graph.facebook.com/v19.0/{a['external_id']}/photos", data={"caption": x.caption, "access_token": a["access_token"]}, files={"source": f}, timeout=300)
+            r.raise_for_status(); out = r.json()
+        elif a["platform"] == "youtube":
+            if not is_video: raise HTTPException(400, "YouTube publish needs a video file")
+            meta = {"snippet": {"title": x.title or x.caption[:90] or "AutoMan AI video", "description": x.caption}, "status": {"privacyStatus": "public"}}
+            init = httpx.Client(proxy=PROXY).post("https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status", headers={"Authorization": f"Bearer {a['access_token']}", "Content-Type": "application/json", "X-Upload-Content-Type": "video/mp4"}, json=meta, timeout=60); init.raise_for_status()
+            up = httpx.Client(proxy=PROXY).put(init.headers["Location"], content=p.read_bytes(), headers={"Content-Type": "video/mp4"}, timeout=600); up.raise_for_status(); out = up.json()
+        else:
+            raise HTTPException(400, f"Publish not implemented for platform {a['platform']} yet")
+    except HTTPException: raise
+    except Exception as e: raise HTTPException(502, f"Publish failed: {e}")
+    c = db(); c.execute("UPDATE content SET status='published' WHERE path=?", (str(p),)); c.execute("INSERT INTO jobs(kind,status,payload,result,created_at) VALUES('publish','done',?,?,?)", (x.model_dump_json(), json.dumps(out), time.time())); c.commit(); c.close()
+    return {"ok": True, "result": out}
 
 @app.get("/api/content")
 def content():

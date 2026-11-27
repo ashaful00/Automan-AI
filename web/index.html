@@ -31,6 +31,13 @@ pre{white-space:pre-wrap;background:#0f172a;padding:12px;border-radius:12px}
 <div class="card" style="margin-top:16px"><h3>Topic Queue (Lifetime)</h3>
 <p style="opacity:.85">Add topics anytime. Schedules use queued topics first, then evergreen topics automatically — one-time setup runs daily for life.</p>
 <input id="qtopic" placeholder="New topic"><button onclick="addTopic()">Add Topic</button> <button onclick="loadTopics()">Refresh Topics</button><pre id="topicOut"></pre></div>
+<div class="card" style="margin-top:16px"><h3>Social Accounts</h3>
+<select id="aplatform"><option value="facebook">Facebook Page</option><option value="youtube">YouTube</option></select>
+<input id="aname" placeholder="Account / Page name"><input id="aext" placeholder="Page / Channel ID"><input id="atoken" placeholder="Access token (from OAuth)">
+<button onclick="addAccount()">Add Account</button> <button onclick="oauthStart()">Start OAuth</button><pre id="acctOut"></pre></div>
+<div class="card" style="margin-top:16px"><h3>Publish</h3>
+<input id="pubacct" placeholder="Account ID"><input id="pubpath" placeholder="Media file path"><input id="pubcap" placeholder="Caption">
+<button onclick="publishNow()">Publish</button><pre id="pubOut"></pre></div>
 <div class="card" style="margin-top:16px"><h3>Content Library</h3>
 <button onclick="loadContent()">Refresh Content</button><pre id="contentOut"></pre></div>
 </div><script>
@@ -57,5 +64,11 @@ async function addTopic(){const r=await(await fetch('/api/topics',{method:'POST'
 topicOut.textContent=JSON.stringify(r,null,2);loadTopics()}
 async function loadTopics(){const r=await(await fetch('/api/topics')).json();
 topicOut.textContent=r.slice(0,20).map(x=>`${x.status} · ${x.topic}`).join('\n')||'Queue empty — evergreen topics will be used'}
+async function addAccount(){const r=await(await fetch('/api/accounts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({platform:aplatform.value,name:aname.value,external_id:aext.value,access_token:atoken.value})})).json();
+acctOut.textContent=JSON.stringify(r,null,2);loadStats()}
+async function oauthStart(){const r=await(await fetch('/api/oauth/'+aplatform.value+'/start')).json();
+acctOut.textContent=JSON.stringify(r,null,2);if(r.auth_url)window.open(r.auth_url,'_blank')}
+async function publishNow(){const r=await(await fetch('/api/publish',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({account_id:parseInt(pubacct.value||'0'),path:pubpath.value,caption:pubcap.value})})).json();
+pubOut.textContent=JSON.stringify(r,null,2);loadStats();loadContent()}
 loadStats();loadContent();loadTopics();
 </script></body></html>
