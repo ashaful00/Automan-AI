@@ -2,3 +2,5 @@ fastapi
 uvicorn
 pydantic
 httpx
+edge-tts
+gTTS

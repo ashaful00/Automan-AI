@@ -12,6 +12,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 import httpx
 
+PROXY = os.getenv("HTTPS_PROXY") or os.getenv("https_proxy") or None
+
 BASE = Path(__file__).resolve().parent.parent
 DB = BASE / "automan.db"
 MEDIA = BASE / "media"; MEDIA.mkdir(exist_ok=True)
@@ -29,7 +31,13 @@ def init():
     CREATE TABLE IF NOT EXISTS content(id INTEGER PRIMARY KEY, kind TEXT, title TEXT, status TEXT, path TEXT, created_at REAL);
     CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
     """)
-    c.commit(); c.close()
+    c.commit()
+    # Seed free, keyless providers so the app works without any API key.
+    if c.execute("SELECT COUNT(*) FROM connectors").fetchone()[0] == 0:
+        c.execute("INSERT INTO connectors(name,category,provider,endpoint,api_key,model,enabled,created_at) VALUES('Pollinations (Free)','text','pollinations','https://text.pollinations.ai','','',1,?)", (time.time(),))
+        c.execute("INSERT INTO connectors(name,category,provider,endpoint,api_key,model,enabled,created_at) VALUES('Ollama (Local)','text','ollama','http://localhost:11434','','llama3.1',0,?)", (time.time(),))
+        c.commit()
+    c.close()
 
 init()
 app = FastAPI(title="AutoMan AI")
@@ -104,7 +112,7 @@ def test_connector(cid: int):
     if r["provider"] == "openai" and r["api_key"]: headers["Authorization"] = f"Bearer {r['api_key']}"
     if r["provider"] == "anthropic" and r["api_key"]: headers = {"x-api-key": r["api_key"], "anthropic-version": "2023-06-01"}
     try:
-        resp = httpx.get(url, headers=headers, timeout=15)
+        resp = httpx.Client(proxy=PROXY).get(url, headers=headers, timeout=15)
         return {"ok": resp.status_code < 400, "status": resp.status_code, "url": url}
     except Exception as e:
         return {"ok": False, "error": str(e), "url": url}
@@ -116,24 +124,28 @@ def ai_generate(prompt: str) -> tuple[str, str]:
     for r in rows:
         try:
             if r["provider"] == "openai" and r["api_key"]:
-                resp = httpx.post("https://api.openai.com/v1/chat/completions",
+                resp = httpx.Client(proxy=PROXY).post("https://api.openai.com/v1/chat/completions",
                     headers={"Authorization": f"Bearer {r['api_key']}"},
                     json={"model": r["model"] or "gpt-4o-mini", "messages": [{"role": "user", "content": prompt}]}, timeout=60)
                 resp.raise_for_status(); return resp.json()["choices"][0]["message"]["content"], "openai"
             if r["provider"] == "anthropic" and r["api_key"]:
-                resp = httpx.post("https://api.anthropic.com/v1/messages",
+                resp = httpx.Client(proxy=PROXY).post("https://api.anthropic.com/v1/messages",
                     headers={"x-api-key": r["api_key"], "anthropic-version": "2023-06-01"},
                     json={"model": r["model"] or "claude-3-5-sonnet-latest", "max_tokens": 1500, "messages": [{"role": "user", "content": prompt}]}, timeout=60)
                 resp.raise_for_status(); return resp.json()["content"][0]["text"], "anthropic"
             if r["provider"] == "gemini" and r["api_key"]:
                 m = r["model"] or "gemini-1.5-flash"
-                resp = httpx.post(f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={r['api_key']}",
+                resp = httpx.Client(proxy=PROXY).post(f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={r['api_key']}",
                     json={"contents": [{"parts": [{"text": prompt}]}]}, timeout=60)
                 resp.raise_for_status(); return resp.json()["candidates"][0]["content"]["parts"][0]["text"], "gemini"
             if r["provider"] == "ollama":
                 base = r["endpoint"] or "http://localhost:11434"
-                resp = httpx.post(f"{base}/api/generate", json={"model": r["model"] or "llama3.1", "prompt": prompt, "stream": False}, timeout=120)
+                resp = httpx.Client(proxy=PROXY).post(f"{base}/api/generate", json={"model": r["model"] or "llama3.1", "prompt": prompt, "stream": False}, timeout=120)
                 resp.raise_for_status(); return resp.json()["response"], "ollama"
+            if r["provider"] == "pollinations":
+                from urllib.parse import quote
+                resp = httpx.Client(proxy=PROXY).get(f"https://text.pollinations.ai/{quote(prompt[:1500])}", timeout=90)
+                resp.raise_for_status(); return resp.text.strip(), "pollinations (free)"
         except Exception as e:
             errors.append(f"{r['provider']}: {e}")
     raise HTTPException(400, "No working text AI provider configured. Add a connector with a valid API key (OpenAI/Anthropic/Gemini) or a running Ollama. Errors: " + "; ".join(errors))
@@ -180,6 +192,40 @@ def slideshow(x: SlideshowIn):
     if r.returncode != 0: raise HTTPException(500, "FFmpeg failed: " + r.stderr[-500:])
     c = db(); c.execute("INSERT INTO content(kind,title,status,path,created_at) VALUES('video',?,'ready',?,?)", (x.title, str(out), time.time())); c.commit(); c.close()
     return {"ok": True, "path": str(out)}
+
+class ImageIn(BaseModel):
+    prompt: str; width: int = 1080; height: int = 1080
+
+class VoiceIn(BaseModel):
+    text: str; voice: str = "en-US-ChristopherNeural"
+
+@app.post("/api/image/generate")
+def image_generate(x: ImageIn):
+    from urllib.parse import quote
+    url = f"https://image.pollinations.ai/prompt/{quote(x.prompt[:800])}?width={x.width}&height={x.height}&seed={int(time.time()) % 100000}&nologo=true"
+    try:
+        resp = httpx.Client(proxy=PROXY).get(url, timeout=120); resp.raise_for_status()
+    except Exception as e:
+        raise HTTPException(502, f"Free image provider failed: {e}")
+    out = MEDIA / f"image-{int(time.time())}.jpg"; out.write_bytes(resp.content)
+    c = db(); c.execute("INSERT INTO content(kind,title,status,path,created_at) VALUES('image',?,'ready',?,?)", (x.prompt[:80], str(out), time.time())); c.commit(); c.close()
+    return {"ok": True, "path": str(out), "provider": "pollinations (free)"}
+
+@app.post("/api/voice/tts")
+async def voice_tts(x: VoiceIn):
+    out = MEDIA / f"voice-{int(time.time())}.mp3"
+    try:
+        import edge_tts
+        await edge_tts.Communicate(x.text, x.voice).save(str(out))
+        return {"ok": True, "path": str(out), "provider": "edge-tts (free)"}
+    except Exception:
+        pass
+    try:
+        from gtts import gTTS
+        gTTS(x.text).save(str(out))
+        return {"ok": True, "path": str(out), "provider": "gTTS (free)"}
+    except Exception as e:
+        raise HTTPException(502, f"Voice generation failed: {e}")
 
 @app.get("/api/content")
 def content():
