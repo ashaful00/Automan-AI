@@ -14,6 +14,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
+import android.util.Base64
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
@@ -73,9 +74,12 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -83,6 +87,8 @@ import androidx.core.content.ContextCompat
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.Calendar
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
@@ -130,6 +136,18 @@ fun httpPostJson(url: String, json: String): String {
 }
 
 fun jsonEscape(s: String): String = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+
+fun newSalt(): String {
+    val bytes = ByteArray(16)
+    SecureRandom().nextBytes(bytes)
+    return Base64.encodeToString(bytes, Base64.NO_WRAP)
+}
+
+fun hashPassword(password: String, salt: String): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    val hashed = digest.digest((salt + ":" + password).toByteArray(Charsets.UTF_8))
+    return Base64.encodeToString(hashed, Base64.NO_WRAP)
+}
 
 fun summarizeArray(text: String, fields: List<String>): String {
     val arr = JSONArray(text)
@@ -262,6 +280,111 @@ fun InfoCard(title: String, body: String, actionLabel: String? = null, onAction:
 }
 
 @Composable
+fun AuthScreen(onSignedIn: (String, String) -> Unit) {
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("automan", Context.MODE_PRIVATE) }
+    var mode by remember { mutableStateOf("welcome") }
+    var firstName by remember { mutableStateOf("") }
+    var lastName by remember { mutableStateOf("") }
+    var email by remember { mutableStateOf(prefs.getString("auth_email", "") ?: "") }
+    var password by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf("") }
+
+    fun validEmail(value: String): Boolean = value.contains("@") && value.substringAfter("@").contains(".")
+
+    fun signUp() {
+        val cleanEmail = email.trim().lowercase(Locale.US)
+        val fullName = (firstName.trim() + " " + lastName.trim()).trim()
+        when {
+            fullName.isEmpty() -> error = "Apna naam likho."
+            !validEmail(cleanEmail) -> error = "Sahi email likho."
+            password.length < 6 -> error = "Password kam se kam 6 characters ka rakho."
+            (prefs.getString("auth_email", "") ?: "").isNotEmpty() -> error = "Is phone par account pehle se hai. Sign in karo."
+            else -> {
+                val salt = newSalt()
+                prefs.edit()
+                    .putString("auth_name", fullName)
+                    .putString("auth_email", cleanEmail)
+                    .putString("auth_salt", salt)
+                    .putString("auth_hash", hashPassword(password, salt))
+                    .putBoolean("auth_session", true)
+                    .putString("profile_name", fullName)
+                    .putString("profile_contact", cleanEmail)
+                    .apply()
+                onSignedIn(fullName, cleanEmail)
+            }
+        }
+    }
+
+    fun signIn() {
+        val cleanEmail = email.trim().lowercase(Locale.US)
+        val savedEmail = prefs.getString("auth_email", "") ?: ""
+        val salt = prefs.getString("auth_salt", "") ?: ""
+        val savedHash = prefs.getString("auth_hash", "") ?: ""
+        when {
+            savedEmail.isEmpty() -> error = "Is phone par account nahi hai. Pehle Sign up karo."
+            cleanEmail != savedEmail -> error = "Email is phone ke account se match nahi karta."
+            hashPassword(password, salt) != savedHash -> error = "Password galat hai."
+            else -> {
+                val name = prefs.getString("auth_name", "") ?: ""
+                prefs.edit().putBoolean("auth_session", true).putString("profile_name", name).putString("profile_contact", cleanEmail).apply()
+                onSignedIn(name, cleanEmail)
+            }
+        }
+    }
+
+    MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xFF8AB4F8), background = Color(0xFF070B1E), surface = Color(0xFF111A3D), onSurface = Color.White, onBackground = Color.White)) {
+    Box(
+        modifier = Modifier.fillMaxSize().background(
+            Brush.verticalGradient(listOf(Color(0xFF070B1E), Color(0xFF111A3D), Color(0xFF05070F)))
+        )
+    ) {
+        Column(
+            modifier = Modifier.fillMaxSize().padding(24.dp).verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Spacer(Modifier.height(28.dp))
+            Avatar(72)
+            when (mode) {
+                "welcome" -> {
+                    Text("AutoMan AI", fontSize = 30.sp, color = Color.White, fontWeight = FontWeight.Bold)
+                    Text("AI automation assistant for creators", fontSize = 18.sp, color = Color(0xFFD7DEFF))
+                    Spacer(Modifier.height(24.dp))
+                    Button(onClick = { mode = "signup"; error = "" }, modifier = Modifier.fillMaxWidth().height(54.dp)) { Text("Sign up") }
+                    OutlinedButton(onClick = { mode = "signin"; error = "" }, modifier = Modifier.fillMaxWidth().height(54.dp)) { Text("I have an account", color = Color.White) }
+                    Text("Account is phone par save hota hai. Password plain text me save nahi hota.", color = Color(0xFFB9C2E8), fontSize = 13.sp)
+                }
+                "signup" -> {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        OutlinedButton(onClick = { mode = "signin"; error = "" }) { Text("Sign in", color = Color.White) }
+                    }
+                    Text("Sign up in AutoMan AI", fontSize = 26.sp, color = Color.White, fontWeight = FontWeight.Bold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(value = firstName, onValueChange = { firstName = it }, modifier = Modifier.weight(1f), label = { Text("First name") }, singleLine = true)
+                        OutlinedTextField(value = lastName, onValueChange = { lastName = it }, modifier = Modifier.weight(1f), label = { Text("Last name") }, singleLine = true)
+                    }
+                    OutlinedTextField(value = email, onValueChange = { email = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Email") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email))
+                    OutlinedTextField(value = password, onValueChange = { password = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Password") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+                    Button(onClick = { signUp() }, modifier = Modifier.fillMaxWidth().height(54.dp)) { Text("Continue") }
+                }
+                else -> {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        OutlinedButton(onClick = { mode = "signup"; error = "" }) { Text("Sign up", color = Color.White) }
+                    }
+                    Text("Sign in AutoMan AI", fontSize = 26.sp, color = Color.White, fontWeight = FontWeight.Bold)
+                    OutlinedTextField(value = email, onValueChange = { email = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Email address") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email))
+                    OutlinedTextField(value = password, onValueChange = { password = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Password") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+                    Button(onClick = { signIn() }, modifier = Modifier.fillMaxWidth().height(54.dp)) { Text("Login") }
+                    Text("Password reset ke liye backend email setup chahiye; abhi account is phone par local hai.", color = Color(0xFFB9C2E8), fontSize = 13.sp)
+                }
+            }
+            if (error.isNotEmpty()) Text(error, color = Color(0xFFFFB4A2))
+        }
+    }
+    }
+}
+
+@Composable
 fun App() {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("automan", Context.MODE_PRIVATE) }
@@ -269,6 +392,7 @@ fun App() {
     var themeName by remember { mutableStateOf(prefs.getString("theme", "Light") ?: "Light") }
     var profileName by remember { mutableStateOf(prefs.getString("profile_name", "") ?: "") }
     var profileContact by remember { mutableStateOf(prefs.getString("profile_contact", "") ?: "") }
+    var signedIn by remember { mutableStateOf(prefs.getBoolean("auth_session", false)) }
     var screen by remember { mutableStateOf(Screen.Chat) }
     var backend by remember { mutableStateOf(prefs.getString("backend", "http://10.0.2.2:8765") ?: "http://10.0.2.2:8765") }
     var backendState by remember { mutableStateOf("Backend not checked yet. Direct mode works on this phone.") }
@@ -421,25 +545,11 @@ fun App() {
         Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             if (splash) {
                 SplashScreen { splash = false }
-            } else if (profileContact.isEmpty()) {
-                Column(
-                    modifier = Modifier.fillMaxSize().padding(24.dp).verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Spacer(Modifier.height(30.dp))
-                    Avatar(96)
-                    Text("Welcome to AutoMan AI", fontSize = 26.sp, fontWeight = FontWeight.Bold)
-                    Text("Apna naam aur Gmail ya mobile number do. Profile sirf is phone par save hota hai.")
-                    OutlinedTextField(value = profileName, onValueChange = { profileName = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Your name") }, singleLine = true)
-                    OutlinedTextField(value = profileContact, onValueChange = { profileContact = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Gmail or mobile number") }, singleLine = true)
-                    Button(onClick = {
-                        if (profileContact.isBlank()) { output = "Gmail ya mobile number likho."; return@Button }
-                        prefs.edit().putString("profile_name", profileName).putString("profile_contact", profileContact).apply()
-                        output = "Signed in on this phone."
-                    }, modifier = Modifier.fillMaxWidth()) { Text("Continue") }
-                    if (output.isNotEmpty()) Text(output)
-                    Text("Google OAuth aur OTP server setup ke baad activate honge. Direct mode abhi bhi kaam karega.", fontSize = 13.sp)
+            } else if (!signedIn) {
+                AuthScreen { name, contact ->
+                    profileName = name
+                    profileContact = contact
+                    signedIn = true
                 }
             } else {
                 Column(modifier = Modifier.fillMaxSize()) {
@@ -743,8 +853,8 @@ fun App() {
                                     }) { Text("Help: automanaihelp@gmail.com") }
                                     InfoCard("About AutoMan AI", "AutoMan AI creators ke liye automation assistant hai: captions, images, flows, schedules aur connected accounts. Ye Muse nahi hai; ye tumhara apna AutoMan app hai.\nVersion: 2.0")
                                     Button(onClick = {
-                                        prefs.edit().remove("profile_contact").remove("profile_name").apply()
-                                        profileContact = ""; profileName = ""
+                                        prefs.edit().putBoolean("auth_session", false).apply()
+                                        signedIn = false
                                     }) { Text("Sign out") }
                                 }
                             }

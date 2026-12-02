@@ -4,11 +4,11 @@ Real integrations only: AI calls go to the provider's official API with the
 user's own key. If no provider is configured, endpoints return a clear error
 instead of fake results.
 """
-import json, os, re, sqlite3, subprocess, threading, time
+import hashlib, hmac, json, os, re, secrets, sqlite3, subprocess, threading, time
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -33,6 +33,8 @@ def init():
     CREATE TABLE IF NOT EXISTS content(id INTEGER PRIMARY KEY, kind TEXT, title TEXT, status TEXT, path TEXT, created_at REAL);
     CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
     CREATE TABLE IF NOT EXISTS topics(id INTEGER PRIMARY KEY, topic TEXT, status TEXT DEFAULT 'pending', created_at REAL, used_at REAL);
+    CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT, email TEXT UNIQUE, salt TEXT, password_hash TEXT, created_at REAL);
+    CREATE TABLE IF NOT EXISTS sessions(id INTEGER PRIMARY KEY, user_id INTEGER, token_hash TEXT UNIQUE, created_at REAL);
     """)
     c.commit()
     # Lightweight migrations for scheduler execution.
@@ -73,8 +75,65 @@ class SlideshowIn(BaseModel):
 def mask(k: str) -> str:
     return ("••••" + k[-4:]) if k and len(k) > 4 else ("set" if k else "")
 
+class RegisterIn(BaseModel):
+    name: str; email: str; password: str
+
+class LoginIn(BaseModel):
+    email: str; password: str
+
+def password_hash(password: str, salt: str) -> str:
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 120000).hex()
+
+def token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+def create_session(c, user_id: int) -> str:
+    token = secrets.token_urlsafe(32)
+    c.execute("INSERT INTO sessions(user_id,token_hash,created_at) VALUES(?,?,?)", (user_id, token_hash(token), time.time()))
+    return token
+
+def current_user(authorization: str = ""):
+    if not authorization.startswith("Bearer "): raise HTTPException(401, "login required")
+    c = db(); row = c.execute("SELECT u.id,u.name,u.email FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=?", (token_hash(authorization[7:]),)).fetchone(); c.close()
+    if not row: raise HTTPException(401, "invalid token")
+    return dict(row)
+
 @app.get("/health")
 def health(): return {"ok": True, "app": "AutoMan AI", "time": time.time()}
+
+@app.post("/api/auth/register")
+def auth_register(x: RegisterIn):
+    email = x.email.strip().lower()
+    if "@" not in email or "." not in email.split("@")[-1]: raise HTTPException(400, "valid email required")
+    if len(x.password) < 6: raise HTTPException(400, "password must be at least 6 characters")
+    if not x.name.strip(): raise HTTPException(400, "name required")
+    salt = secrets.token_hex(16)
+    c = db()
+    try:
+        cur = c.execute("INSERT INTO users(name,email,salt,password_hash,created_at) VALUES(?,?,?,?,?)", (x.name.strip(), email, salt, password_hash(x.password, salt), time.time()))
+        token = create_session(c, cur.lastrowid); c.commit()
+    except sqlite3.IntegrityError:
+        c.close(); raise HTTPException(409, "account already exists")
+    c.close(); return {"token": token, "user": {"name": x.name.strip(), "email": email}}
+
+@app.post("/api/auth/login")
+def auth_login(x: LoginIn):
+    email = x.email.strip().lower(); c = db()
+    row = c.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
+    if not row or not hmac.compare_digest(password_hash(x.password, row["salt"]), row["password_hash"]):
+        c.close(); raise HTTPException(401, "invalid email or password")
+    token = create_session(c, row["id"]); c.commit(); c.close()
+    return {"token": token, "user": {"name": row["name"], "email": row["email"]}}
+
+@app.get("/api/auth/me")
+def auth_me(authorization: str = Header(default="")):
+    return {"user": current_user(authorization)}
+
+@app.post("/api/auth/logout")
+def auth_logout(authorization: str = Header(default="")):
+    if authorization.startswith("Bearer "):
+        c = db(); c.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash(authorization[7:]),)); c.commit(); c.close()
+    return {"ok": True}
 
 @app.get("/api/stats")
 def stats():
