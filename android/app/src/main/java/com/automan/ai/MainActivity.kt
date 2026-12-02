@@ -182,7 +182,7 @@ fun setLocalReminder(context: Context, timeHHMM: String, label: String): String 
 @Composable
 fun Avatar(size: Int = 40) {
     Image(
-        painter = painterResource(id = R.mipmap.ic_launcher),
+        painter = painterResource(id = R.drawable.ic_launcher_foreground),
         contentDescription = "AutoMan AI avatar",
         modifier = Modifier.size(size.dp).clip(CircleShape)
     )
@@ -205,7 +205,7 @@ fun SplashScreen(onDone: () -> Unit) {
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Image(
-                painter = painterResource(id = R.mipmap.ic_launcher),
+                painter = painterResource(id = R.drawable.ic_launcher_foreground),
                 contentDescription = "AutoMan AI logo",
                 modifier = Modifier.size(140.dp).scale(scale.value).clip(CircleShape)
             )
